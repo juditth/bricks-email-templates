@@ -3,7 +3,7 @@
  * Plugin Name: Bricks Email Templates
  * Plugin URI: https://github.com/juditth/bricks-email-templates
  * Description: Build and map file-based HTML email templates for Bricks Builder forms.
- * Version:     1.0.4
+ * Version:     1.0.5
  * Author:      Jitka Klingenbergová
  * Author URI:  https://vyladeny-web.cz/
  * License:     GPL-2.0-or-later
@@ -12,14 +12,14 @@
  * Requires at least: 6.0
  * Requires PHP: 8.0
  * Domain Path: /languages
- * Stable Tag: 1.0.4
+ * Stable Tag: 1.0.5
  */
 
 if (!defined('ABSPATH')) {
     exit;
 }
 
-define('BET_VERSION', '1.0.4');
+define('BET_VERSION', '1.0.5');
 define('BET_PLUGIN_DIR', plugin_dir_path(__FILE__));
 define('BET_PLUGIN_URL', plugin_dir_url(__FILE__));
 define('BET_THEME_TEMPLATES_FOLDER', 'bricks-email-templates');
@@ -342,9 +342,30 @@ class Bricks_Email_Templates
             wp_mkdir_p($dir);
         }
         if (is_dir($dir) && wp_is_writable($dir)) {
+            $this->protect_upload_template_directory($dir);
             return $dir;
         }
         return '';
+    }
+
+    private function protect_upload_template_directory($dir)
+    {
+        if (!is_dir($dir) || !wp_is_writable($dir)) {
+            return;
+        }
+
+        $files = array(
+            '.htaccess' => "# Bricks Email Templates\nOptions -Indexes\n<IfModule mod_authz_core.c>\nRequire all denied\n</IfModule>\n<IfModule !mod_authz_core.c>\nDeny from all\n</IfModule>\n",
+            'web.config' => "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<configuration>\n  <system.webServer>\n    <security>\n      <requestFiltering>\n        <fileExtensions>\n          <add fileExtension=\".html\" allowed=\"false\" />\n        </fileExtensions>\n      </requestFiltering>\n    </security>\n  </system.webServer>\n</configuration>\n",
+            'index.php' => "<?php\n// Silence is golden.\n",
+        );
+
+        foreach ($files as $file => $content) {
+            $path = trailingslashit($dir) . $file;
+            if (!file_exists($path)) {
+                @file_put_contents($path, $content, LOCK_EX);
+            }
+        }
     }
 
     private function is_upload_template_path($path)
@@ -451,6 +472,16 @@ class Bricks_Email_Templates
     private function build_template_file_content($html)
     {
         return ltrim((string) $html);
+    }
+
+    private function sanitize_template_html_for_current_user($html)
+    {
+        $html = (string) $html;
+        if (!current_user_can('unfiltered_html')) {
+            return wp_kses_post($html);
+        }
+
+        return $html;
     }
 
     private function contains_php_code($content)
@@ -771,10 +802,14 @@ class Bricks_Email_Templates
 
         if (!self::$primary_email_seen) {
             $template_id = $this->get_mapped_template_id($form_id, 'email');
-            if ($template_id && $template_id !== 'none') {
+            if ($template_id && $template_id !== 'none' && $this->mail_matches_form_context($args, $fields, 'email')) {
                 $args = $this->apply_template_to_mail_args($args, $template_id, $fields, $debug_log);
+                self::$primary_email_seen = true;
+                return $args;
             }
-            self::$primary_email_seen = true;
+            if ((!$template_id || $template_id === 'none') && $this->mail_matches_form_context($args, $fields, 'email')) {
+                self::$primary_email_seen = true;
+            }
             return $args;
         }
 
@@ -789,6 +824,10 @@ class Bricks_Email_Templates
         }
 
         $old_message = isset($args['message']) ? $args['message'] : '';
+        if (!$this->mail_matches_form_context($args, $fields, 'confirmation')) {
+            return $args;
+        }
+
         $args = $this->apply_template_to_mail_args($args, $template_id, $fields, $debug_log);
         if (isset($args['message']) && $args['message'] !== $old_message) {
             self::$active_form_id = '';
@@ -798,6 +837,93 @@ class Bricks_Email_Templates
         }
 
         return $args;
+    }
+
+    private function mail_matches_form_context($args, $fields, $target)
+    {
+        $target = $this->normalize_template_target($target);
+        $message = isset($args['message']) ? (string) $args['message'] : '';
+        if ($target === 'confirmation' && $this->mail_recipients_match_submitted_email($args, $fields)) {
+            return true;
+        }
+
+        if ($target === 'confirmation') {
+            return false;
+        }
+
+        return $this->message_contains_submitted_field_values($message, $fields);
+    }
+
+    private function mail_recipients_match_submitted_email($args, $fields)
+    {
+        $recipients = $this->extract_email_addresses(isset($args['to']) ? $args['to'] : array());
+        if (empty($recipients)) {
+            return false;
+        }
+
+        $submitted_emails = $this->get_submitted_email_values($fields);
+        foreach ($submitted_emails as $email) {
+            if (in_array($email, $recipients, true)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private function extract_email_addresses($value)
+    {
+        $emails = array();
+        $items = is_array($value) ? $value : preg_split('/[,;]/', (string) $value);
+        foreach ($items as $item) {
+            $item = is_array($item) ? implode(',', $item) : (string) $item;
+            if (preg_match_all('/[A-Z0-9._%+\-]+@[A-Z0-9.\-]+\.[A-Z]{2,}/i', $item, $matches)) {
+                foreach ($matches[0] as $email) {
+                    $email = sanitize_email($email);
+                    if ($email && is_email($email)) {
+                        $emails[] = strtolower($email);
+                    }
+                }
+            }
+        }
+
+        return array_values(array_unique($emails));
+    }
+
+    private function get_submitted_email_values($fields)
+    {
+        $emails = array();
+        foreach ($fields as $field) {
+            $value = isset($field['value']) ? $field['value'] : '';
+            foreach ($this->extract_email_addresses($value) as $email) {
+                $emails[] = $email;
+            }
+        }
+
+        return array_values(array_unique($emails));
+    }
+
+    private function message_contains_submitted_field_values($message, $fields)
+    {
+        $message = strtolower(wp_strip_all_tags((string) $message));
+        $matches = 0;
+
+        foreach ($fields as $field) {
+            $value = isset($field['value']) ? trim((string) $field['value']) : '';
+            if ($value === '' || strlen($value) < 4 || is_email($value)) {
+                continue;
+            }
+
+            if (strpos($message, strtolower($value)) !== false) {
+                $matches++;
+            }
+
+            if ($matches >= 1) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private function normalize_nested_html_documents($message)
@@ -1045,10 +1171,7 @@ class Bricks_Email_Templates
             wp_send_json_error('Insufficient permissions');
         }
 
-        $custom_html = isset($_POST['custom_html']) ? wp_unslash($_POST['custom_html']) : '';
-        if (!current_user_can('unfiltered_html')) {
-            $custom_html = wp_kses_post($custom_html);
-        }
+        $custom_html = $this->sanitize_template_html_for_current_user(isset($_POST['custom_html']) ? wp_unslash($_POST['custom_html']) : '');
         if (trim($custom_html) === '') {
             wp_send_json_error('HTML template is required.');
         }
@@ -1290,7 +1413,7 @@ class Bricks_Email_Templates
 
         $form_id = sanitize_text_field(wp_unslash($_POST['related_form_id'] ?? ''));
         $sample_fields = $this->get_sample_fields_for_form($form_id);
-        $custom_html = isset($_POST['custom_html']) ? wp_unslash($_POST['custom_html']) : '';
+        $custom_html = $this->sanitize_template_html_for_current_user(isset($_POST['custom_html']) ? wp_unslash($_POST['custom_html']) : '');
         if (trim($custom_html) === '') {
             wp_send_json_error('HTML template is required.');
         }
